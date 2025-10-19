@@ -1,0 +1,247 @@
+import json
+import re
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from aiogram import Bot, Dispatcher, types, Router, F
+from aiogram.enums import ParseMode
+from aiogram.types import Message, ContentType
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import Command
+
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+API_TOKEN = '123123123123123'
+REPORT_CHAT_ID = -12312312312312312  # Чат для отчета
+ID_PATTERN = re.compile(r"\b[a-f0-9]{8}\b", re.IGNORECASE)
+JSON_FILE = 'pending_ids.json'
+
+# Список ID саппортов, которым разрешено создавать апелляции
+AUTHORIZED_SUPPORT_IDS = {213123121, 12312312}  # сюда добавь нужные user_id
+EXCLUDED_USER_IDS = [123123123, 123123123, 12312312, 123123123]  # кто НЕ может давать ответы на апилы
+
+bot = Bot(token=API_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher(storage=MemoryStorage())
+router = Router()
+dp.include_router(router)
+
+# Загрузка или создание JSON хранилища
+def load_data():
+    try:
+        with open(JSON_FILE, 'r') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+def save_data(data):
+    with open(JSON_FILE, 'w') as f:
+        json.dump(data, f, indent=2)
+
+# Добавление ID в хранилище, только если сообщение от саппорта
+def add_pending_id(chat_id, chat_title, msg_time, id_str, user_id):
+    logging.info(f"Попытка добавить ID {id_str} от пользователя {user_id} в чат {chat_id}")
+    if user_id not in AUTHORIZED_SUPPORT_IDS:
+        logging.warning(f"Пользователь {user_id} не авторизован для добавления ID {id_str}")
+        return
+    data = load_data()
+    if id_str in data:
+        logging.info(f"ID {id_str} уже есть в кэше, не добавляю")
+        return
+    data[id_str] = {
+        'chat_id': chat_id,
+        'chat_title': chat_title or str(chat_id),
+        'timestamp': msg_time.astimezone(timezone.utc).isoformat(),
+        'responded': False
+    }
+    logging.info(f"✅ Добавлен ID {id_str} из чата {chat_title} ({chat_id}) от пользователя {user_id}")
+    save_data(data)
+
+# Отметить ID как отвеченный, если пользователь не в списке исключенных
+def mark_id_as_responded(id_str, user_id):
+    if user_id in EXCLUDED_USER_IDS:
+        logging.info(f"Игнорируем сообщение от пользователя {user_id} — он в списке исключенных")
+        return
+    data = load_data()
+    if id_str in data:
+        logging.info(f"Ответ получен по ID: {id_str} от пользователя {user_id}, удаляю из кэша")
+        del data[id_str]
+        save_data(data)
+
+@router.message(F.text == "/chatid")
+async def send_chat_id(message: Message):
+    chat_id = message.chat.id
+    chat_title = message.chat.title or "без названия"
+    await message.reply(f"ℹ️ ID этого чата: <code>{chat_id}</code>\nНазвание: <b>{chat_title}</b>")
+    logging.info(f"Пользователь {message.from_user.id} запросил chat_id: {chat_id} ({chat_title})")
+
+# Получение зависших ID по чатам
+def get_pending_ids():
+    data = load_data()
+    result = {}
+    now = datetime.now(timezone.utc)
+    for id_str, info in data.items():
+        ts = datetime.fromisoformat(info['timestamp'])
+        if not info['responded'] and (now - ts > timedelta(seconds=10)):
+            chat_title = info['chat_title']
+            result.setdefault(chat_title, []).append(id_str)
+    return result
+
+# Функция для безопасной отправки сообщений с повторными попытками
+async def send_message_safe(chat_id, message_text):
+    retries = 3  # Количество попыток отправки
+    for attempt in range(retries):
+        try:
+            # Попробуем отправить сообщение по chat_id
+            await bot.send_message(chat_id=chat_id, text=message_text)
+            logging.info(f"Сообщение отправлено в чат {chat_id} с текстом: {message_text}")
+            return
+        except Exception as e:
+            logging.error(f"Ошибка при отправке сообщения в чат {chat_id}, попытка {attempt+1}: {e}")
+            if attempt == retries - 1:
+                logging.error(f"Не удалось отправить сообщение в чат {chat_id} после {retries} попыток.")
+            await asyncio.sleep(2)  # Задержка между попытками
+
+@router.message(Command("очистить"))
+async def clear_cache(message: Message):
+    user_id = message.from_user.id
+    if user_id not in AUTHORIZED_SUPPORT_IDS:
+        await message.reply("⛔ У тебя нет доступа к очистке кэша.")
+        return
+
+    with open(JSON_FILE, 'w') as f:
+        json.dump({}, f)
+    logging.info(f"✅ Кэш был очищен по команде от пользователя {user_id}")
+    await message.reply("✅ Кэш успешно очищен.")
+
+@router.message(Command("удалить"))
+async def remove_ids(message: Message):
+    user_id = message.from_user.id
+    text = message.text.strip()
+
+    if not text.startswith("/удалить") or len(text.split()) < 2:
+        await message.reply("⚠️ Неправильный формат команды. Используйте: /удалить {id1} {id2} ...")
+        return
+
+    _, *ids_to_remove = text.split()
+
+    if user_id not in AUTHORIZED_SUPPORT_IDS:
+        await message.reply("⛔ У тебя нет доступа для удаления ID.")
+        return
+
+    data = load_data()
+    deleted_ids = []
+
+    for id_to_remove in ids_to_remove:
+        if id_to_remove in data:
+            del data[id_to_remove]
+            deleted_ids.append(id_to_remove)
+        else:
+            logging.warning(f"Попытка удалить несуществующий ID {id_to_remove} пользователем {user_id}")
+
+    if deleted_ids:
+        save_data(data)
+        await message.reply(f"✅ Удалены следующие ID из кэша:\n" + "\n".join(deleted_ids))
+        logging.info(f"Пользователь {user_id} удалил ID {', '.join(deleted_ids)} из кэша.")
+    else:
+        await message.reply("⚠️ Нет найденных ID для удаления.")
+
+
+@router.message()
+async def handle_message(message: Message):
+    if message.text and message.text.startswith('/'):
+        return
+
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    chat_title = message.chat.title or str(chat_id)
+
+    # Текст для поиска ID — из подписи к медиа или из обычного текста
+    text_to_check = message.caption or message.text or ''
+    if not text_to_check:
+        logging.info("Пустое сообщение — пропускаем")
+        return
+
+    ids_in_msg = ID_PATTERN.findall(text_to_check)
+    if not ids_in_msg:
+        logging.info("ID не найдено в сообщении")
+        return
+
+    data = load_data()
+    for id_str in ids_in_msg:
+        if id_str in data:
+            # Попытка закрыть завис
+            if user_id in EXCLUDED_USER_IDS:
+                logging.info(f"Пользователь {user_id} исключён из удаления ID — пропускаем {id_str}")
+                continue
+            if chat_id == data[id_str]['chat_id']:
+                logging.info(f"✅ Удаляем ID {id_str} — ответ от пользователя {user_id}")
+                mark_id_as_responded(id_str, user_id)
+        else:
+            # Попытка добавить новый ID
+            if user_id not in AUTHORIZED_SUPPORT_IDS:
+                logging.info(f"Пользователь {user_id} не авторизован на добавление ID — пропускаем {id_str}")
+                continue
+            if not (message.photo or message.document or message.video):
+                logging.info(f"Сообщение без медиа от пользователя {user_id} — ID {id_str} не фиксируем")
+                continue
+            logging.info(f"✅ Добавлен новый ID {id_str} в кэш от пользователя {user_id}")
+            add_pending_id(
+                chat_id=chat_id,
+                chat_title=chat_title,
+                msg_time=message.date,
+                id_str=id_str,
+                user_id=user_id
+            )
+
+# Каждые 30 минут — отчёт в общий чат
+async def report_to_main_chat():
+    while True:
+        await asyncio.sleep(1800)
+        pending = get_pending_ids()
+
+        if pending:
+            full_report = "<b>Зависшие апелляции:</b>\n"
+            for chat_title, ids in pending.items():
+                ids_block = "\n".join(ids)
+                full_report += f"<b>{chat_title}:</b>\n{ids_block}\n\n"
+            logging.info("Отправка отчета в главный чат")
+            await send_message_safe(REPORT_CHAT_ID, full_report)
+        else:
+            logging.info("Зависов нет — отправка сообщения в главный чат")
+            await send_message_safe(REPORT_CHAT_ID, "<b>Зависов нет</b>")
+
+async def report_to_trader_chats():
+    while True:
+        # Получаем московское время
+        now_msk = datetime.now(timezone(timedelta(hours=3)))
+        hour = now_msk.hour
+
+        # Интервал в зависимости от времени суток
+        if 10 <= hour < 22:
+            interval = 2 * 60 * 60  # 2 часа в секундах
+        else:
+            interval = 4 * 60 * 60  # 4 часа в секундах
+
+        pending = get_pending_ids()
+        data = load_data()
+
+        for chat_title, ids in pending.items():
+            if ids:
+                ids_block = "\n".join(ids)
+                full_message = f"Апелляции без ответа:\n{ids_block}"
+                logging.info(f"Попытка отправки отчета в чат {chat_title} с ID:\n{ids_block}")
+                chat_id = data[ids[0]]['chat_id']
+                await send_message_safe(chat_id, full_message)
+
+        await asyncio.sleep(interval)
+
+async def main():
+    asyncio.create_task(report_to_main_chat())
+    asyncio.create_task(report_to_trader_chats())
+    await dp.start_polling(bot)
+
+if __name__ == '__main__':
+    asyncio.run(main())
